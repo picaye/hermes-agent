@@ -202,13 +202,53 @@ async def _target(authority, actor):
         # A Bot Chat handed off to a messaging lane stays the bot's chat there: delivery follows it.
         ref = lane = handed_off_ref(authority, target.session_id)
         if ref is None:
-            ref = resolve_local_target(authority, actor, target.session_id)
+            try:
+                ref = resolve_local_target(authority, actor, target.session_id)
+            except AuthorityRefusal as exc:
+                if exc.reason != 'admission_conflict' or not _bot_chat_lane_abandoned(authority, _row_fields(row)):
+                    raise
+                # An era's ``/new`` closed this titled chat and left its lane on a successor with its
+                # own history: the restore will never adopt it again (#140642 heals only the empty
+                # replacement). Move the dead chat aside and mint a fresh one under the titled-create
+                # lock, the judgement the boot release applies to a handed-off lane that moved on
+                # (#143286). The pin the producer read names the chat the door itself replaces:
+                # ``_moved_aside_by_this_door`` admits this beat.
+                ref = await _create_bot_chat(authority, actor,
+                                             displace_judged=(row or target).session_id)
+                if ref is None:
+                    raise
     authority.authorize(actor, ref, 'session:submit')
     live = authority.sessions[ref.session_id]
     entry = authority.runner.session_store.lookup_by_session_key(live.route)
     if (live.source.platform != Platform.LOCAL and lane is None) or entry is None:
         raise AuthorityRefusal('admission_conflict')
     return ref, live, entry
+
+
+def _bot_chat_lane_abandoned(authority, row) -> bool:
+    """Whether the adopted tip of the titled Bot Chat is closed and its lane now names a
+    conversation outside its lineage: an era's ``/new`` (``session_reset``) opened a successor with
+    its own history on the chat's route and left the title and the binding receipt on the closed
+    row. ``restore_local_session`` then refuses ``admission_conflict`` on every delivery forever
+    (#140642 heals only the empty replacement a self-heal minted with no transcript), with nothing
+    written: the profile goes blind to its own cron output until a door moves the dead chat aside
+    and mints a fresh one, as the boot release does for a handed-off lane that moved on (#143286).
+    A row that still names its own lane, a lineage relative that holds it (compression), an empty
+    replacement the restore re-homes itself, or an open row stays put."""
+    store = authority_persistence(authority)
+    try:
+        record = store.sessions.get(store.lineage.tip(row['id']))
+    except Exception:
+        return False
+    if record is None or record.ended_at is None:
+        return False
+    entry = authority.runner.session_store.lookup_by_session_key(record.session_key or '')
+    if entry is None or entry.session_id == record.session_id:
+        return False
+    if (store.lineage.lineage(entry.session_id) or [entry.session_id])[0] == \
+            (store.lineage.lineage(record.session_id) or [record.session_id])[0]:
+        return False  # a compression relative still holds the lane: the restore adopts it
+    return store.bindings.target_has_history(entry.session_id)
 
 
 def displaceable_bot_chat(authority, row, subject=None):
@@ -338,13 +378,16 @@ def _displace_bot_chat(store, sid):
     return store.sessions.retitle_canonical_bot_chat(sid, name)
 
 
-async def _create_bot_chat(authority, actor, *, displace=None):
+async def _create_bot_chat(authority, actor, *, displace=None, displace_judged=None):
     """No Bot Chat yet (or *displace*, an API conversation holding its title, is moved aside first): mint it the way ``hermes chat --in ~ -c "Bot Chat" --create-if-missing``
     did on the CLI lane this door replaced, so a fresh profile's first delivery has somewhere
     to land instead of being recorded as failed. Same owner step as ``session.create`` with a
     title: lookup, creation and title run under the authority's titled-create lock, with the
     commits off the owner loop (N90). Creation is the actor's own capability; a submit-only
-    principal (owner recovery) still gets ``not_found``."""
+    principal (owner recovery) still gets ``not_found``. *displace_judged* is the same promise
+    for a holder the door judged by a rule ``displaceable_bot_chat`` does not carry (the lane an
+    era's ``/new`` abandoned): it is verified only as the current holder, under this lock.
+    """
     if 'session:create' not in actor.capabilities:
         raise AuthorityRefusal('not_found')
     from gateway.session_local import commit_local_session, stage_local_session, staged_creation_follows
@@ -358,14 +401,17 @@ async def _create_bot_chat(authority, actor, *, displace=None):
     async with lock:
         held = store.sessions.get_by_title('Bot Chat')
         if held is not None:
-            if (displace is None or held.session_id != displace
-                    or displaceable_bot_chat(authority, held, actor.subject) != displace):
+            if displace_judged is not None:
+                if held.session_id != displace_judged:
+                    return None
+            elif (displace is None or held.session_id != displace
+                  or displaceable_bot_chat(authority, held, actor.subject) != displace):
                 return None
-            logger.warning("Bot Chat title held by %s, a conversation no FIFO can own: moving it aside", displace)
+            logger.warning("Bot Chat title held by %s, a conversation no FIFO can own: moving it aside", held.session_id)
             # False: the title moved since the check. A lane's ``/new`` frees a handed-off Bot Chat's
             # title from the store's worker thread, outside this lock (``release_superseded_bot_chat``):
             # nobody holds it then, so this delivery mints the replacement.
-            if (not await tracked_write(authority, partial(_displace_bot_chat, store, displace))
+            if (not await tracked_write(authority, partial(_displace_bot_chat, store, held.session_id))
                     and store.sessions.get_by_title('Bot Chat') is not None):
                 return None
         # The Bot Chat follows its profile whoever mints it (a Bot or cron delivery, a peer DM),
