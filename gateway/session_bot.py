@@ -915,7 +915,16 @@ async def _deliver(connection, params):
             holder = authority_persistence(authority).sessions.get_by_title('Bot Chat')
             ref, live, entry = await _target(authority, actor)
             pinned = params.get('session_id', entry.session_id)
-            if pinned != entry.session_id and not _moved_aside_by_this_door(authority, holder, pinned):
+            # The pin is the identity the producer discovered, and discovery names the Chat:
+            # ``_bot_chat_tip`` reports ``lineage.tip`` of the titled row, which a real ``/new``
+            # never advances (its reset child is not a compression continuation), while the route
+            # entry and the receipt march on to the successor together. Comparing the pin to only
+            # the transcript head therefore refused every later beat with ``admission_conflict``
+            # and blinded the profile to its own bot-chat output for good (cto/dawn). A pin naming
+            # the chat this door itself resolved to is the same conversation it discovered; a pin
+            # naming any other session stays refused unless this door moved that chat aside.
+            if pinned not in (entry.session_id, ref.session_id) \
+                    and not _moved_aside_by_this_door(authority, holder, pinned):
                 raise AuthorityRefusal('admission_conflict')
             return await _admit(authority, actor, home, root, key, message, ref, live, entry, author=author,
                                 notification_category=category)

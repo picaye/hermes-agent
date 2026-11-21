@@ -96,3 +96,58 @@ async def test_a_stamped_chat_whose_lane_still_names_its_lineage_is_never_moved(
     assert first['session_id'] == old
     assert db.sessions.get(old).title == 'Bot Chat'
     await async_wait_until(lambda: len(headless.executed) == 1, timeout=10, interval=.05)
+
+
+async def _wedge_chat_by_real_reset(headless, tmp_path):
+    """The live cto/dawn shape: a real ``/new`` on the bound, titled Bot Chat.
+
+    ``SessionStore.reset_session`` ends the titled row ``session_reset``, publishes a successor
+    conversation in the same chat, and advances the route entry and the binding receipt's
+    lineage/entry together onto it — so ``restore_local_session`` SUCCEEDS (nothing refuses in
+    the recovery layer). The wedge lives in the delivery door: the producer's discovery
+    (``_bot_chat_tip`` = ``lineage.tip`` of the titled row — a reset child is not a compression
+    continuation) pins the chat's id, while the door resolves the advanced transcript head.
+    """
+    from gateway.session_local import create_local_session
+    authority = headless.authority
+    ref = create_local_session(authority, _local_owner(authority).actor, dict(
+        source='cli', cwd=str(tmp_path), model='m', toolsets=[], request_id='real-reset-wedge'))
+    db = authority.persistence
+    db.sessions.set_title(ref.session_id, 'Bot Chat')
+    seed_messages(db, ref.session_id, {'role': 'user', 'content': 'era one'})
+    route = authority.sessions[ref.session_id].route
+    entry = authority.runner.session_store.reset_session(route)  # the real /new
+    del authority.sessions[ref.session_id]  # the restart that dropped the live conversation
+    return ref.session_id, entry.session_id, route
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_chat_beats_its_own_advanced_head_onto_the_door(headless, tmp_path):
+    # Every ``/new`` on a profile's Bot Chat refused its own cron output forever: the pin names
+    # the chat (the titled row ``lineage.tip`` still reports), the head advanced — a head-only
+    # comparison raised ``admission_conflict`` on every beat, self-targeted or cross-store,
+    # with no receipt written, surviving restarts. The door resolves the same chat the producer
+    # pinned, so the beat lands; nobody displaces a live chat whose head answers to its own id.
+    from tests.waiting import async_wait_until
+    authority, db = headless.authority, headless.authority.persistence
+    chat, head, _route = await _wedge_chat_by_real_reset(headless, tmp_path)
+    assert chat != head
+    receipt = db.bindings.receipt(chat)
+    assert receipt.current_target == head and head in receipt.lineage, \
+        'the real reset advanced the receipt: the recovery layer never refuses'
+    first = await _deliver(authority, 'e5')  # before the fix: raises admission_conflict
+    assert first['session_id'] == chat
+    assert db.sessions.get(chat).title == 'Bot Chat', 'the chat is alive: nobody moves it aside'
+    assert db.sessions.get_by_title('Bot Chat').session_id == chat, 'no second Bot Chat'
+    await async_wait_until(lambda: len(headless.executed) == 1, timeout=10, interval=.05)
+    assert headless.executed[0][0] in (chat, head), 'the turn runs on the chat the door resolved'
+    # A pin naming a foreign session is still refused: only this chat's own identity satisfies it.
+    from gateway.session_authorities import served_profile_name
+    from gateway.session_bot import deliver
+    from persistence_assembly import store_location
+    home = Path(store_location(db.scope)).parent.resolve()
+    with pytest.raises(AuthorityRefusal) as refused:
+        await deliver(_local_owner(authority), dict(
+            id='f' * 64, profile=served_profile_name(home),
+            message='stale pin', session_id='20260101_000000_notthis'))
+    assert refused.value.reason == 'admission_conflict'
