@@ -35,6 +35,12 @@ def _require_identity(db: SessionDB) -> None:
         pytest.skip("filesystem does not expose st_dev/st_ino for identity checks")
 
 
+def _primed_replacement_sample(db: SessionDB) -> None:
+    """t_7f1b9979: see tests.hermes_state._wal_generation_harness.primed_replacement_sample."""
+    from tests.hermes_state._wal_generation_harness import primed_replacement_sample
+    primed_replacement_sample(db)
+
+
 @pytest.mark.platforms("posix")
 def test_replace_with_new_inode_fails_loudly_without_fts_repair(tmp_path):
     live = tmp_path / "state.db"
@@ -49,6 +55,7 @@ def test_replace_with_new_inode_fails_loudly_without_fts_repair(tmp_path):
     os.replace(other, live)
     assert _stat_changed(live, recorded)
 
+    _primed_replacement_sample(db)
     with pytest.raises(StateDbReplacedError, match="replaced underneath"):
         db.append_message("live-sess", role="user", content="after-replace")
 
@@ -68,6 +75,7 @@ def test_second_write_after_halt_does_not_attempt_repair(tmp_path):
     alt = _make_db(other, "t", "b")
     alt.close()
     os.replace(other, live)
+    _primed_replacement_sample(db)
     with pytest.raises(StateDbReplacedError):
         db.append_message("s", role="user", content="first")
     with pytest.raises(StateDbReplacedError):
@@ -142,6 +150,7 @@ def test_fts_scoped_error_on_replaced_file_skips_fts_fail_open(tmp_path):
     alt.close()
     os.replace(other, live)
 
+    _primed_replacement_sample(db)
     with pytest.raises(StateDbReplacedError):
         db._enter_fts_fail_open(
             sqlite3.DatabaseError(
@@ -172,6 +181,7 @@ def test_copyfile_same_inode_fails_loudly_without_fts_repair(tmp_path):
     if recorded is not None:
         st = os.stat(live)
         assert (st.st_dev, st.st_ino) == recorded
+    _primed_replacement_sample(db)
     with pytest.raises(StateDbReplacedError, match="replaced underneath"):
         db.append_message("live-sess", role="user", content="after-cp")
     assert db._db_replaced is True

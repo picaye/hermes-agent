@@ -335,14 +335,100 @@ _FTS_OLD_INDEXED_CONTENT_SQL = _fts_indexed_content_sql("old")
 MAX_FTS5_QUERY_CHARS = 2_048
 
 
-def stat_db_file_identity(path) -> tuple[int, int] | None:
-    """``(st_dev, st_ino)`` for *path*, or None.  st_ino=0 (Windows, some network FS) would false-positive
-    every replaced-file check, so it counts as unknown."""
+# Sentinel outcomes for the replacement-latch probe (t_7f1b9979).
+#
+# The distinction is load-bearing: a host-wide macOS shield/lock-transition storm makes
+# os.stat() raise EACCES for seconds while the file itself is untouched. The old pattern
+# ``_stat_db_file_identity(path) != recorded`` then compared ``None != (st_dev, st_ino)``
+# and latched a sticky "file was replaced" verdict on a FAILED PROBE — every write raised
+# StateDbReplacedError and the statedb guard kickstarted the gateway 120 s later, killing
+# in-flight cron/workers (five kickstarts in nine days on the fleet host). A failed stat
+# means INCONCLUSIVE and must never count toward a replacement verdict.
+DB_IDENTITY_ABSENT = "absent"
+DB_IDENTITY_INCONCLUSIVE = "inconclusive"
+
+# How many consecutive CONCLUSIVE mismatching samples, spanning how long, must a handle see
+# before latching a replacement: a real mv/cp persists across samples; a storm self-heals
+# in <90 s and never yields a single conclusive mismatch.
+REPLACEMENT_CONFIRM_SAMPLES = 2
+REPLACEMENT_CONFIRM_MIN_INTERVAL_S = 15.0
+
+
+def stat_db_file_identity_sample(path) -> "tuple[int, int] | str":
+    """Classify one stat of *path* for replacement latching.
+
+    ``(st_dev, st_ino)`` when the stat succeeded; ``DB_IDENTITY_ABSENT`` when the path
+    conclusively names nothing (ENOENT / ENOTDIR); ``DB_IDENTITY_INCONCLUSIVE`` for any
+    other stat failure (EACCES during a storm) and for an all-zero identity (Windows,
+    some network FS — st_ino=0 would false-positive every replaced-file check, so it
+    counts as unknown)."""
     try:
         st = os.stat(path)
+    except FileNotFoundError:
+        return DB_IDENTITY_ABSENT
+    except NotADirectoryError:
+        return DB_IDENTITY_ABSENT
     except OSError:
-        return None
-    return (st.st_dev, st.st_ino) if st.st_dev and st.st_ino else None
+        return DB_IDENTITY_INCONCLUSIVE
+    return (st.st_dev, st.st_ino) if st.st_dev and st.st_ino else DB_IDENTITY_INCONCLUSIVE
+
+
+def stat_db_file_identity(path) -> tuple[int, int] | None:
+    """``(st_dev, st_ino)`` for *path*, or None when the identity cannot be established.
+
+    None means UNKNOWN, never "replaced": callers latching a sticky replacement verdict
+    must go through :class:`IdentityReplacementStreak` (t_7f1b9979), not compare None
+    against a recorded tuple."""
+    sample = stat_db_file_identity_sample(path)
+    return sample if isinstance(sample, tuple) else None
+
+
+class IdentityReplacementStreak:
+    """Debounce for a sticky "the file / WAL generation was replaced" latch (t_7f1b9979).
+
+    Feed every probe round a verdict: ``True`` = a CONCLUSIVE sample showing a different
+    identity (a different ``(st_dev, st_ino)``, or a conclusive absence); ``False`` = a
+    conclusive sample showing the recorded identity; ``None`` = inconclusive (the stat
+    failed — e.g. transient EACCES during a host-wide storm).
+
+    A confirm requires at least ``min_samples`` consecutive ``True`` verdicts spanning at
+    least ``min_interval_s``. Inconclusive verdicts neither confirm nor reset: a failed
+    probe is evidence of nothing, and a storm landing between two real-mismatch samples
+    must not erase the first sample either.
+    """
+
+    __slots__ = ("min_samples", "min_interval_s", "clock", "_count", "_first_at")
+
+    def __init__(self, *, min_samples: int = REPLACEMENT_CONFIRM_SAMPLES,
+                 min_interval_s: float = REPLACEMENT_CONFIRM_MIN_INTERVAL_S,
+                 clock=time.monotonic) -> None:
+        self.min_samples = min_samples
+        self.min_interval_s = min_interval_s
+        self.clock = clock
+        self._count = 0
+        self._first_at: float | None = None
+
+    def reset(self) -> None:
+        self._count = 0
+        self._first_at = None
+
+    def observe(self, mismatch: "bool | None") -> bool:
+        """True only when the replacement is CONFIRMED; callers latch sticky state on that."""
+        if mismatch is None:
+            return False
+        if not mismatch:
+            self.reset()
+            return False
+        now = self.clock()
+        if self._count == 0:
+            self._first_at = now
+            self._count = 1
+            return False
+        self._count += 1
+        if self._count >= self.min_samples and now - self._first_at >= self.min_interval_s:
+            self.reset()
+            return True
+        return False
 
 
 # Row probes shared by the messages / compression mixins.

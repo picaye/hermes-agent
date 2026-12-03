@@ -20,6 +20,7 @@ import pytest
 import hermes_state
 import hermes_state_wal
 from hermes_state import DeletedWalGenerationError, SessionDB
+from tests.hermes_state._wal_generation_harness import primed_loss_sample
 
 
 @pytest.fixture
@@ -67,6 +68,7 @@ def test_close_after_halt_runs_no_checkpoint(tmp_path, force_wal):
     db = _make_db(path, "s", "before")
     _require_wal(db)
     _unlink_sidecars(path)
+    primed_loss_sample(db)  # t_7f1b9979: first conclusive loss sample must not latch
 
     with pytest.raises(DeletedWalGenerationError):
         db.append_message("s", role="user", content="after-unlink")
@@ -110,6 +112,7 @@ def test_halt_disables_close_time_checkpoint(tmp_path, force_wal):
         pytest.skip("Connection.setconfig not available")
 
     _unlink_sidecars(path)
+    primed_loss_sample(db)  # t_7f1b9979: first conclusive loss sample must not latch
 
     with patch.object(db._conn, "setconfig", wraps=setconfig) as mock_setconfig:
         with pytest.raises(DeletedWalGenerationError):

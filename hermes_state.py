@@ -31,8 +31,10 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
 from hermes_state_common import (
     TITLE_SOURCE_DERIVED as _TITLE_SOURCE_DERIVED, TITLE_SOURCE_LLM as _TITLE_SOURCE_LLM,
     TITLE_SOURCE_USER as _TITLE_SOURCE_USER,
+    DB_IDENTITY_ABSENT, DB_IDENTITY_INCONCLUSIVE, IdentityReplacementStreak,
     escape_like as _escape_like, _placeholders,
     stat_db_file_identity as _stat_db_file_identity,
+    stat_db_file_identity_sample as _stat_db_file_identity_sample,
 )
 from hermes_state_holders import read_only_db_uri
 from hermes_state_pidns import holder_pid_checkable
@@ -624,6 +626,12 @@ class SessionDB(
         self._db_file_application_id: int = 0
         self._db_sidecar_identity: dict[str, tuple] = {}
         self._db_replaced = self._db_wal_generation_lost = False
+        # t_7f1b9979: debounce for the two sticky latches above. A failed identity stat is
+        # inconclusive (never a replacement verdict); latching requires >=2 consecutive
+        # CONCLUSIVE mismatching samples spaced >=15 s, so a transient host-wide EACCES
+        # storm cannot stop every write and hand the gateway to the statedb guard.
+        self._db_replaced_streak = IdentityReplacementStreak()
+        self._wal_generation_streak = IdentityReplacementStreak()
         # Durable capture of a lost WAL generation (see _capture_retired_generation): once per handle.
         self._retired_generation_capture: Optional[Path] = None
         self._retired_capture_lock = threading.Lock()
@@ -1219,6 +1227,9 @@ class SessionDB(
 
     def _record_db_file_identity(self) -> None:
         """Snapshot inode plus the on-disk generation header when present."""
+        # A fresh generation snapshot restarts the confirmation window (t_7f1b9979).
+        self._db_replaced_streak.reset()
+        self._wal_generation_streak.reset()
         self._db_file_identity = _stat_db_file_identity(self.db_path)
         self._db_sidecar_identity = _stat_sqlite_sidecar_identity(self.db_path)
         disk_id = _read_sqlite_application_id(self.db_path)
@@ -1233,28 +1244,61 @@ class SessionDB(
                 self._db_file_application_id = int(pragma_row[0])
 
     def _db_file_was_replaced(self) -> bool:
-        """True when the path no longer names the file this instance opened."""
-        recorded = self._db_file_identity
-        if recorded is not None and _stat_db_file_identity(self.db_path) != recorded:
-            return True
-        recorded_app = int(self._db_file_application_id or 0)
-        if not recorded_app:
-            return False
-        # Header 0 = WAL not yet checkpointed, not a replace; a real replacement is nonzero.
-        disk_app = _read_sqlite_application_id(self.db_path)
-        return bool(disk_app and disk_app != recorded_app)
+        """True once a replacement of the opened file is CONFIRMED.
 
-    def _wal_generation_was_lost(self) -> bool:
-        """True when the WAL/SHM generation this handle opened is gone. Recorded
-        generation: pure stat (no /proc walk on healthy writes). Empty identity
-        (WAL appeared after open, or cleared by a clean close()): probe
-        /proc/self/fd for deleted sidecars and adopt the current ones once clean."""
+        A failed identity stat is INCONCLUSIVE and never latches (t_7f1b9979): during a
+        macOS shield/lock-transition storm os.stat() raises EACCES host-wide while the file
+        is untouched, and the old ``probe != recorded`` comparison read that None as a
+        different identity — sticky StateDbReplaced, every write dead, guard kickstart 120 s
+        later. Only a successful stat showing a different (st_dev, st_ino) — a conclusive
+        absence — or a mismatching SQLite header application_id (a cp-over keeps the inode)
+        counts as a sample, and the streak confirms only after >=2 consecutive conclusive
+        mismatching samples spanning >=15 s (a real mv/cp persists; a storm self-heals).
+        """
+        recorded = self._db_file_identity
+        verdict: Optional[bool] = None
+        if recorded is not None:
+            sample = _stat_db_file_identity_sample(self.db_path)
+            if sample is not DB_IDENTITY_INCONCLUSIVE:
+                verdict = sample != recorded
+        recorded_app = int(self._db_file_application_id or 0)
+        if recorded_app:
+            # Header 0 = WAL not yet checkpointed, not a replace; a real replacement is
+            # nonzero. A header read that fails tells us nothing either way.
+            disk_app = _read_sqlite_application_id(self.db_path)
+            if disk_app is not None:
+                app_mismatch = bool(disk_app) and disk_app != recorded_app
+                verdict = app_mismatch if verdict is None else (verdict or app_mismatch)
+        return self._db_replaced_streak.observe(verdict)
+
+    def _sidecar_generation_verdict(self) -> Optional[bool]:
+        """One probe round against the recorded WAL/SHM generation.
+
+        ``True`` = conclusively lost (a sidecar is absent or now names a different inode),
+        ``False`` = conclusively intact, ``None`` = every stat failed — inconclusive, which
+        must never be read as generation loss (t_7f1b9979, same EACCES-storm class as the
+        file-replacement check above)."""
         recorded = self._db_sidecar_identity or {}
         base = os.fspath(self.db_path)
-        if recorded:
-            return any(
-                _stat_db_file_identity(Path(base + suffix)) != ident for suffix, ident in recorded.items()
-            )
+        match_seen = False
+        for suffix, ident in recorded.items():
+            sample = _stat_db_file_identity_sample(Path(base + suffix))
+            if sample is DB_IDENTITY_INCONCLUSIVE:
+                continue
+            if sample is DB_IDENTITY_ABSENT or sample != ident:
+                return True
+            match_seen = True
+        return False if match_seen else None
+
+    def _wal_generation_was_lost(self) -> bool:
+        """True when the WAL/SHM generation this handle opened is CONFIRMED gone. Recorded
+        generation: pure stat (no /proc walk on healthy writes); an inconclusive stat round
+        never latches and confirmation needs >=2 conclusive loss samples spanning >=15 s
+        (t_7f1b9979). Empty identity (WAL appeared after open, or cleared by a clean
+        close()): probe /proc/self/fd for deleted sidecars and adopt the current ones once
+        clean."""
+        if self._db_sidecar_identity:
+            return self._wal_generation_streak.observe(self._sidecar_generation_verdict())
         if not self._wal_active:  # no sidecar generation to lose; keep /proc off the hot path
             return False
         if sys.platform.startswith("linux"):
@@ -1271,6 +1315,7 @@ class SessionDB(
         current_identity = _stat_sqlite_sidecar_identity(self.db_path)
         if current_identity:
             self._db_sidecar_identity = current_identity
+            self._wal_generation_streak.reset()
         return False
 
     def _halt_if_db_generation_changed(self) -> None:
@@ -1546,9 +1591,21 @@ class SessionDB(
             pass
         with self._lock:
             if self._conn:
+                # t_7f1b9979: retire (pin) only on PROVEN generation loss. An INCONCLUSIVE
+                # verdict (every sidecar stat failed — the EACCES-storm class) must NOT
+                # retire here: retiring pins the connection for the life of the process,
+                # so storm-time closes would each leak a descriptor and recreate the
+                # EMFILE class of outage at a new site. A single conclusive loss sample is
+                # enough at close (the handle is ending; the >=2-sample debounce exists
+                # only to keep a transient blip from latching writes process-wide), and a
+                # PASSIVE checkpoint against a truly gone WAL fails inside its own
+                # try/except so the close still completes.
                 generation_lost = not self.read_only and (
                     self._db_wal_generation_lost
-                    or (bool(self._db_sidecar_identity) and self._wal_generation_was_lost())
+                    or (
+                        bool(self._db_sidecar_identity)
+                        and self._sidecar_generation_verdict() is True
+                    )
                 )
                 # Loss is settled here, not at exit: the unlinked WAL inode dies with this process's
                 # last descriptor (the capture raises and the handle stays open when it fails).

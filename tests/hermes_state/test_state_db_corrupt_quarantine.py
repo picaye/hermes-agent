@@ -182,6 +182,8 @@ class TestQuarantineScope:
             alt.close()
             os.replace(other, live)
             db._conn = _MalformedConn(real_conn)
+            from tests.hermes_state._wal_generation_harness import primed_replacement_sample
+            primed_replacement_sample(db)  # t_7f1b9979: sample 1 pending, no latch yet
             with pytest.raises(StateDbReplacedError):
                 db.create_session(session_id="s2", source="cli", model="test")
             assert db._db_replaced is True

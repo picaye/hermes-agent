@@ -61,6 +61,29 @@ def lose_sidecars(db_path: Path, *, rename: bool) -> None:
             side.unlink()
 
 
+def primed_loss_sample(db: SessionDB) -> None:
+    """t_7f1b9979: one conclusive loss sample below the confirmation window must not latch.
+
+    Take the first sample (asserting the live probe stays silent), then move it outside
+    the 15 s window so the NEXT write is the second consecutive conclusive sample and the
+    halt fires. This keeps the debounce timing deterministic instead of sleeping in tests.
+    """
+    assert db._wal_generation_was_lost() is False, (
+        "a single conclusive loss sample must not latch before the confirmation window"
+    )
+    db._wal_generation_streak._first_at -= db._wal_generation_streak.min_interval_s
+
+
+def primed_replacement_sample(db: SessionDB) -> None:
+    """t_7f1b9979 counterpart of :func:`primed_loss_sample` for the file-replaced probe:
+    take the first conclusive mismatch sample (must stay un-latched), then move it outside
+    the 15 s window so the next probe is the second, confirming sample."""
+    assert db._db_file_was_replaced() is False, (
+        "a single conclusive mismatch sample must not latch before the confirmation window"
+    )
+    db._db_replaced_streak._first_at -= db._db_replaced_streak.min_interval_s
+
+
 def write_second_generation(db_path: Path, n_rows: int) -> int:
     """From a process that does NOT already hold this db open, mint a fresh WAL generation through the path
     (as any non-hermes opener would), write ``n_rows`` messages and checkpoint them into the main file.
@@ -150,6 +173,11 @@ _GATEWAY_CHILD = textwrap.dedent(
             except DeletedWalGenerationError:
                 capture = db._retired_generation_capture
                 emit(event="write", refused=True, artifact=None if capture is None else str(capture))
+        elif cmd == "shift-halt-window":
+            # t_7f1b9979: move the first conclusive loss sample outside the 15 s
+            # confirmation window so the next write is the confirming second sample.
+            db._wal_generation_streak._first_at -= db._wal_generation_streak.min_interval_s
+            emit(event="window_shifted")
         elif cmd == "close":
             try:
                 db.close()

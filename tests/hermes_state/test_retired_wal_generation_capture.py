@@ -24,7 +24,8 @@ from hermes_state_dbfile import (
     RETIRED_GENERATION_MANIFEST, RetiredGenerationCaptureError, capture_retired_wal_generation,
 )
 from tests.hermes_state._wal_generation_harness import (
-    gateway_writer, integrity_ok_conn, lose_sidecars, make_db, pin_wal, require_wal, write_second_generation,
+    gateway_writer, integrity_ok_conn, lose_sidecars, make_db, pin_wal, primed_loss_sample,
+    require_wal, write_second_generation,
 )
 
 FD_DIRECTORY = "/proc/self/fd" if sys.platform.startswith("linux") else "/dev/fd"
@@ -90,6 +91,7 @@ def test_halt_captures_the_exact_retired_generation(tmp_path, force_wal, rename)
     identity = db._db_sidecar_identity["-wal"]
     lose_sidecars(path, rename=rename)
     original = _descriptor_contents(_descriptor_for(identity))
+    primed_loss_sample(db)  # t_7f1b9979: first conclusive loss sample must not latch
 
     with pytest.raises(DeletedWalGenerationError):
         db.append_message("gw-0", role="user", content="after the loss")
@@ -225,6 +227,7 @@ def test_capture_selects_the_recorded_inode_not_the_pathname(tmp_path, force_wal
         assert other_identity != identity
         other_before = _descriptor_contents(_descriptor_for(other_identity))
 
+        primed_loss_sample(db)  # t_7f1b9979: first conclusive loss sample must not latch
         with pytest.raises(DeletedWalGenerationError):
             db.append_message("gw-0", role="user", content="after the loss")
 
@@ -269,6 +272,11 @@ def _assert_retired_rows_recoverable_after_exit(tmp_path, *, rename):
         gw.next_event("ready")
         lose_sidecars(path, rename=rename)
 
+        gw.send("write")
+        first = gw.next_event("write")
+        assert first["refused"] is False  # t_7f1b9979: sample 1 pending, no halt yet
+        gw.send("shift-halt-window")
+        gw.next_event("window_shifted")
         gw.send("write")
         refused = gw.next_event("write")
         assert refused["refused"] is True

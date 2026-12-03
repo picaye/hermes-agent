@@ -83,7 +83,9 @@ class TestInodeReplacement:
         # "Cannot operate on a closed database".
         assert a._conn is not None, "retired generation closed while holders live"
         from hermes_state import StateDbReplacedError
+        from tests.hermes_state._wal_generation_harness import primed_replacement_sample
 
+        primed_replacement_sample(a)  # t_7f1b9979: first conclusive sample must not latch
         with pytest.raises(StateDbReplacedError):
             a.create_session(
                 session_id="old-gen-session",

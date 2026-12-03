@@ -216,6 +216,9 @@ def acquire(db_path: Optional[Path] = None) -> SessionDB:
                     # File replaced: retire this generation so it is never lent again, then elect one
                     # caller to open the replacement. It stays alive for its holders, tracked in
                     # ``_retired`` by ``id(db)`` so their releases find it after the path remaps.
+                    # A None probe is inconclusive (t_7f1b9979: transient host-wide EACCES during
+                    # macOS shield storms) and must never retire; this retirement is non-sticky
+                    # anyway (the next acquire re-opens the path), so no confirmation streak applies.
                     generation.retired = True
                     del _generations[path]
                     _retired[id(generation.db)] = generation

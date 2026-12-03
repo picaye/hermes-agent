@@ -25,8 +25,8 @@ from hermes_state import (
 )
 from hermes_state_dbfile import _pread_db_header, iter_deleted_sqlite_sidecar_holders
 from tests.hermes_state._wal_generation_harness import (
-    gateway_writer, integrity_ok_path, lose_sidecars, make_db, message_count, pin_wal, require_wal,
-    write_second_generation,
+    gateway_writer, integrity_ok_path, lose_sidecars, make_db, message_count, pin_wal,
+    primed_loss_sample, require_wal, write_second_generation,
 )
 
 
@@ -284,6 +284,9 @@ def test_writer_halts_after_own_wal_unlinked(tmp_path, force_wal):
     assert recorded is not None
     lose_sidecars(path, rename=False)
 
+    # t_7f1b9979: a single conclusive loss sample below the confirmation window must not
+    # latch; the second consecutive sample (past the window) confirms the halt.
+    primed_loss_sample(db)
     with pytest.raises(DeletedWalGenerationError, match="deleted state.db-wal"):
         db.append_message("s", role="user", content="after-unlink")
     assert db._db_wal_generation_lost is True
@@ -463,6 +466,14 @@ def _assert_new_generation_survives_retirement_and_exit(tmp_path, *, rename_side
         expected = write_second_generation(path, n_rows=400)
         assert integrity_ok_path(path)
 
+        gw.send("write")
+        # t_7f1b9979: the FIRST conclusive loss sample is below the confirmation window and
+        # must not latch. The write lands inside this handle's orphaned WAL inode (the main
+        # file is only ever touched at checkpoint, which the loss-aware close refuses), so
+        # gen2's rows on the path are still safe; the SECOND sample confirms the halt.
+        assert gw.next_event("write")["refused"] is False
+        gw.send("shift-halt-window")
+        gw.next_event("window_shifted")
         gw.send("write")
         assert gw.next_event("write")["refused"] is True
 
