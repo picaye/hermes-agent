@@ -108,6 +108,50 @@ Default assignee (used when no profile fits a task): {default_assignee}
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 
+# --- Auto-fan-out evidence gate (t_a1978d6c) --------------------------------
+# A card escalated into ``triage`` (e.g. by ``block_loop_detected``) often
+# carries nothing but a short title. The aux LLM will happily invent a whole
+# SDLC project from a bare 2-word-concept title: on 2026-12-03 t_c3be5018
+# ("auth-trapped lane", body NULL) fanned out into 5 phantom cards across 4
+# profiles, one of which burned a full worker session on a non-existent auth
+# bug. Decomposition from title text alone confabulates scope, so the
+# AUTOMATIC path requires evidence of a real multi-step scope *before*
+# spending the LLM call:
+#
+#   * a linked workflow template (``workflow_template_id`` set), or
+#   * an explicit ``decompose: yes`` marker line in the body, or
+#   * a numbered step list (two or more ``1.`` / ``2)`` / ``Step 3:`` lines).
+#
+# A card failing the gate is left in triage untouched for the human /
+# specifier lane (fan-out 0 <= 1 child). The manual ``hermes kanban
+# decompose`` CLI carries explicit human intent and is never gated.
+AUTO_FANOUT_MARKER = "decompose: yes"
+_DECOMPOSE_MARKER_RE = re.compile(
+    r"^[ \t]*decompose[ \t]*:[ \t]*yes[ \t]*$", re.IGNORECASE | re.MULTILINE,
+)
+_NUMBERED_STEP_RE = re.compile(
+    r"^[ \t]*(?:step[ \t]+[0-9]+[ \t]*[:.)]?|[0-9]+[.)])[ \t]+\S",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def fanout_evidence(task: kb.Task) -> tuple[bool, str]:
+    """``(True, evidence)`` when the card may auto-fan-out, else
+    ``(False, why-not)``. Deterministic and LLM-free by design: the guard's
+    whole point is that scope inference from free text is unreliable."""
+    if (getattr(task, "workflow_template_id", None) or "").strip():
+        return True, "workflow_template_id set"
+    body = task.body or ""
+    if _DECOMPOSE_MARKER_RE.search(body):
+        return True, f"explicit '{AUTO_FANOUT_MARKER}' marker line in body"
+    steps = _NUMBERED_STEP_RE.findall(body)
+    if len(steps) >= 2:
+        return True, f"numbered step list in body ({len(steps)} steps)"
+    return False, (
+        "body carries no workflow_template_id, no numbered step list, and no "
+        f"explicit '{AUTO_FANOUT_MARKER}' marker"
+    )
+
 
 @dataclass
 class DecomposeOutcome:
@@ -119,6 +163,7 @@ class DecomposeOutcome:
     fanout: bool = False
     child_ids: list[str] | None = None
     new_title: Optional[str] = None
+    gated: bool = False  # auto-fan-out evidence gate refused this card (no LLM spent)
 
 
 def _profile_author() -> str:
@@ -305,13 +350,26 @@ def decompose_task(
     *,
     author: Optional[str] = None,
     timeout: Optional[int] = None,
+    auto: bool = False,
 ) -> DecomposeOutcome:
     """Decompose a triage task into a graph of child tasks. Expected failures
     (not in triage, no aux client, API error, malformed/empty reply) surface
-    as ``ok=False``."""
+    as ``ok=False``. ``auto=True`` marks the unattended dispatcher path: the
+    card must first pass :func:`fanout_evidence`, or nothing happens at all
+    (``gated=True``) — a bare title alone never fans out (t_a1978d6c)."""
     task, reason = _load_triage_task(task_id)
     if task is None:
         return DecomposeOutcome(task_id, False, reason)
+
+    if auto:
+        allowed, evidence = fanout_evidence(task)
+        if not allowed:
+            return DecomposeOutcome(
+                task_id, False,
+                f"auto-fan-out gate: {evidence} — left in triage for human "
+                "specification or an explicit marker",
+                gated=True,
+            )
 
     routing = _load_routing(root_assignee=task.assignee)
     raw, reason = _call_aux(

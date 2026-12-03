@@ -274,18 +274,30 @@ class _KanbanDispatcher:
                     for tid in triage_ids:
                         if attempted >= auto_decompose_per_tick:
                             break
+                        result = self._decompose_one(_decomp, slug, tid)
+                        if result is None:
+                            # Evidence gate refused the card deterministically
+                            # — no aux call was spent, so it must not eat one
+                            # of the per-tick slots other cards can use.
+                            continue
                         attempted += 1
-                        successes += self._decompose_one(_decomp, slug, tid)
+                        successes += result
         return successes
 
     @staticmethod
-    def _decompose_one(_decomp: Any, slug: str, tid: str) -> int:
-        """Decompose one triage task; returns 1 on success, 0 otherwise."""
+    def _decompose_one(_decomp: Any, slug: str, tid: str) -> Optional[int]:
+        """Decompose one triage task. Returns 1 on success, 0 on a real
+        attempt that failed, or ``None`` when the auto-fan-out evidence gate
+        refused the card before any LLM call (t_a1978d6c)."""
         try:
-            outcome = _decomp.decompose_task(tid, author="auto-decomposer")
+            outcome = _decomp.decompose_task(tid, author="auto-decomposer", auto=True)
         except Exception:
             logger.exception("kanban auto-decompose: decompose_task crashed on %s", tid)
             return 0
+        if getattr(outcome, "gated", False):
+            # Bare-title card: skipped every tick for free, left in triage.
+            logger.debug("kanban auto-decompose [%s]: %s gated: %s", slug, tid, outcome.reason)
+            return None
         if not outcome.ok:
             # Common no-op reasons (no aux client) must not spam logs every tick.
             logger.debug("kanban auto-decompose [%s]: %s skipped: %s", slug, tid, outcome.reason)

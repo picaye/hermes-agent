@@ -177,7 +177,10 @@ def test_failing_triage_card_is_not_rebilled_every_tick(tmp_path: Path, failure:
     model = AuxModel()
     with FakeLLMServer(aux=model) as srv:
         b = Board(tmp_path, srv.base_url, extra_config=GATEWAY_CONFIG)
-        doomed = b.create("an idea the decomposer can never split", "--triage")
+        # "decompose: yes" satisfies the fan-out evidence gate (t_a1978d6c): the
+        # auto path only queries the aux model for bodies that prove real scope.
+        doomed = b.create("an idea the decomposer can never split", "--triage",
+                          "--body", "decompose: yes")
         model.replies[doomed] = FAILURES[failure]
         with gateway(b) as proc:
             wait_until(lambda: proc.poll() is not None or billed_for(srv, doomed) >= 1, 120,
@@ -201,7 +204,7 @@ def test_valid_three_child_graph_bills_once_and_links_children(tmp_path: Path) -
     model = AuxModel()
     with FakeLLMServer(aux=model) as srv:
         b = Board(tmp_path, srv.base_url, extra_config=GATEWAY_CONFIG)
-        root = b.create("ship the feature", "--triage")
+        root = b.create("ship the feature", "--triage", "--body", "decompose: yes")
         model.replies[root] = _graph(3, edges={2: [0]})
         with gateway(b) as proc:
             wait_until(lambda: proc.poll() is not None or b.task(root)["status"] != "triage", 120,
