@@ -83,6 +83,13 @@ DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 # Within this window a GitHub PR URL in a comment blocks re-spawn.
 _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
 
+# Re-assert a ``respawn_guarded`` board event at most this often while the same
+# gate keeps holding. The dispatcher ticks every minute; one event per tick per
+# gated card is pure noise (t_2fee21c7 accumulated 361 rows while correctly
+# waiting on a human merge). Hourly keeps ``tail`` proof-of-life and lets
+# companion probes age the gate from the run start.
+_RESPAWN_GUARD_EVENT_REASSERT_SECONDS = 3600  # 1 hour
+
 _RESPAWN_GUARD_PR_URL_RE = re.compile(
     r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
     re.IGNORECASE,
@@ -2097,15 +2104,28 @@ def _dispatch_lane_task(
     if guard_reason is not None:
         result.respawn_guarded.append((task_id, guard_reason))
         # Event so ``hermes kanban tail`` shows why the task looks stuck.
-        # Honour kanban.default_assignee: when the dispatcher hits an unassigned ready task and an
-        # operator-configured fallback exists, persist the assignment and proceed. This removes the
-        # dashboard footgun where a task created without an assignee parks in 'ready' forever even though
-        # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
-        # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
-        # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
+        # One row per guard state, not per tick: while a card parks on the same
+        # gate (e.g. ``active_pr`` awaiting a human merge decision) a per-tick
+        # write appends one event every minute forever — t_2fee21c7 accumulated
+        # 361 rows of pure noise. Re-assert hourly so ``tail`` still proves the
+        # guard is live and companion probes can age the gate from the run start
+        # (same shape as the ``skipped_nonspawnable`` once-per-condition rule).
         if not dry_run:
             with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+                payload_json = _kb._json_or_null({"reason": guard_reason})
+                last_guard = conn.execute(
+                    "SELECT payload, created_at FROM task_events "
+                    "WHERE task_id = ? AND kind = 'respawn_guarded' "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if (
+                    last_guard is None
+                    or last_guard["payload"] != payload_json
+                    or int(time.time()) - int(last_guard["created_at"])
+                    >= _RESPAWN_GUARD_EVENT_REASSERT_SECONDS
+                ):
+                    _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
 
     def _count_spawn(name: str) -> None:
@@ -2425,8 +2445,12 @@ def _dispatch_once_locked(
             break
         row_assignee = row["assignee"]
         if not row_assignee:
-            # Honour kanban.default_assignee so an unassigned task doesn't
-            # park in 'ready' forever.
+            # Honour kanban.default_assignee: when the dispatcher hits an unassigned ready task and an
+            # operator-configured fallback exists, persist the assignment and proceed. This removes the
+            # dashboard footgun where a task created without an assignee parks in 'ready' forever even though
+            # the operator's intent ("default") was perfectly clear (#27145). Mutating the row (not just the
+            # in-memory view) keeps diagnostics and the board state consistent: the task is now legitimately
+            # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
             if not default_assignee or not _apply_default_assignee(
                 conn, row["id"], default_assignee, dry_run=dry_run,
             ):
