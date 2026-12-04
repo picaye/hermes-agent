@@ -216,6 +216,26 @@ def test_checkout_inside_a_guarded_root_is_not_hermes_state():
         guard.check(PROJECT_ROOT.parent / "config.yaml")
 
 
+def test_payload_manifest_probe_beside_the_checkout_passes_reads_only():
+    """pm.environments._payload_manifest attempts to read ``<checkout>/../manifest.json``
+    on every boot (hermes_bootstrap → activate_dependencies, before any fixture), treating
+    a failing read as "not a sealed payload". On a default install that probe sits one
+    level above the exempt checkout but still under the guarded home, so refusing it made
+    every gateway-importing test error at fixture setup (t_59ec9be6). Reads and metadata
+    probes of that exact file pass; writes/deletes of it, and everything else under the
+    home, stay refused."""
+    from tests.home_io_guard import HomeIOGuard
+
+    manifest = PROJECT_ROOT.parent / "manifest.json"
+    guard = HomeIOGuard(lambda: [PROJECT_ROOT.parent])
+    guard.check(manifest)                                   # the open() probe
+    guard.check(manifest, metadata=True)                    # an is_file()/stat probe
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(manifest, destructive=True)             # never scribble on the live manifest
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(PROJECT_ROOT.parent / "manifest.json.bak")
+
+
 @pytest.mark.parametrize("kind", ["environments", "test-environment"])
 def test_pm_generation_dir_around_the_running_venv_is_the_interpreter(tmp_path, kind):
     """scripts/run_tests.sh runs ``<home>/installs/<key>/<kind>/<gen>/venv`` with HOME pointed at the

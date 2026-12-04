@@ -49,6 +49,20 @@ _INTERPRETER_PREFIXES = tuple({
 _normcase = os.path.normcase
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
 
+# A default install's SEALED-PAYLOAD manifest sits one level ABOVE its checkout (install.sh
+# lays the checkout at $HERMES_HOME/hermes-agent; the bundle writes manifest.json beside it).
+# pm.environments._payload_manifest probes that exact path on every boot — activate_dependencies
+# reaches it before any fixture runs — and treats a failing read as "not a payload". The probe
+# lies just outside the checkout exemption above, so on a real install every test that imports
+# gateway.run (first import: hermes_bootstrap) errored at fixture setup (#t_59ec9be6). Reads of
+# that one file are install layout, like the checkout itself — not Hermes state. Writes and
+# deletes stay refused: a test scribbling on the live payload manifest is still a TEST BUG.
+_PAYLOAD_MANIFEST = Path(__file__).resolve().parent.parent.parent / "manifest.json"
+_PAYLOAD_MANIFEST_PROBES = frozenset({
+    _normcase(os.fspath(_PAYLOAD_MANIFEST)),
+    _normcase(os.path.realpath(_PAYLOAD_MANIFEST)),
+})
+
 
 def _within(path: str, prefix: str) -> bool:
     """``Path(path).is_relative_to(prefix)`` for two normalized, case-folded absolute strings."""
@@ -124,6 +138,8 @@ class HomeIOGuard:
             # tree merely to decide that the original path was forbidden.
             for root in roots:
                 if _within(absolute, root):
+                    if absolute in _PAYLOAD_MANIFEST_PROBES and not destructive:
+                        return
                     self.refuse(value)
             if resolved is None:
                 resolved = _normcase(os.path.realpath(absolute))
@@ -135,6 +151,8 @@ class HomeIOGuard:
                     return
             for root in roots:
                 if _within(resolved, root):
+                    if resolved in _PAYLOAD_MANIFEST_PROBES and not destructive:
+                        return
                     self.refuse(value)
         finally:
             self.checking.active = False
