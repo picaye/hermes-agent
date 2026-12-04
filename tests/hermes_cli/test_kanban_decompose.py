@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json as jsonlib
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -256,3 +257,150 @@ def test_decompose_returns_false_when_task_not_triage(kanban_home):
     assert outcome.ok is False
 
 
+
+
+# --- Auto-fan-out evidence gate (t_a1978d6c) --------------------------------
+# Incident replay: t_c3be5018 ("auth-trapped lane", body NULL) was escalated
+# to triage by block_loop_detected; the auto-decomposer invented a 5-card
+# web-auth SDLC project from the two-word title and burned four profiles on a
+# false premise. The gate must stop that class of confabulation.
+
+_INCIDENT_FANOUT_PAYLOAD = jsonlib.dumps({
+    "fanout": True,
+    "rationale": "auth project",
+    "tasks": [
+        {"title": "Investigate auth-trapped lane incident",
+         "body": "Reproduce the auth trap on the lane.",
+         "assignee": "pm", "parents": []},
+        {"title": "Diagnose current auth lane behavior",
+         "body": "Root-cause the redirect/auth failure.",
+         "assignee": "dev", "parents": [0]},
+        {"title": "Implement the fix",
+         "body": "Fix the auth handling.",
+         "assignee": "dev", "parents": [1]},
+        {"title": "Verify fix and add regression test",
+         "body": "Confirm the auth trap no longer occurs.",
+         "assignee": "qa", "parents": [2]},
+        {"title": "Security review auth lane changes",
+         "body": "Ensure the fix does not weaken auth.",
+         "assignee": "security", "parents": [2]},
+    ],
+})
+
+_INCIDENT_PROFILES = ["orchestrator", "pm", "dev", "qa", "security"]
+
+
+def _auto_decompose(tid: str, payload: str):
+    """Run the unattended dispatcher path against a mocked aux LLM that
+    replays ``payload``; returns (outcome, aux_mock)."""
+    patches = _patch_list_profiles(_INCIDENT_PROFILES)
+    for p in patches:
+        p.start()
+    try:
+        with patch("agent.auxiliary_client.call_llm",
+                   return_value=_fake_aux_response(payload)) as aux:
+            outcome = decomp.decompose_task(
+                tid, author="auto-decomposer", auto=True,
+            )
+    finally:
+        for p in patches:
+            p.stop()
+    return outcome, aux
+
+
+def test_auto_fanout_gate_blocks_bare_title_incident_replay(kanban_home):
+    """The exact incident body (title-only, NULL body) must fan out to 0
+    children and spend no aux call."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="auth-trapped lane", triage=True)
+
+    outcome, aux = _auto_decompose(tid, _INCIDENT_FANOUT_PAYLOAD)
+
+    assert outcome.gated is True
+    assert outcome.ok is False
+    assert outcome.fanout is False
+    assert not outcome.child_ids
+    assert "auto-fan-out gate" in outcome.reason
+    # Gating happens BEFORE the LLM call — the worst-case 5-card reply the
+    # real model produced never even gets requested.
+    assert aux.call_count == 0
+    # Card is left untouched in triage for the human/specifier lane.
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+        assert task.status == "triage"
+        assert task.body is None
+        children = kb.list_tasks(conn, limit=100)
+        assert [c.id for c in children if c.id != tid] == []
+
+
+def test_auto_fanout_allows_explicit_marker(kanban_home):
+    with kbc.connect() as conn:
+        tid = kb.create_task(
+            conn, title="auth-trapped lane",
+            body="Reframe notes here.\ndecompose: yes\n", triage=True,
+        )
+    outcome, aux = _auto_decompose(tid, _INCIDENT_FANOUT_PAYLOAD)
+    assert outcome.ok and outcome.fanout
+    assert len(outcome.child_ids) == 5
+    assert aux.call_count == 1
+
+
+def test_auto_fanout_allows_numbered_step_list(kanban_home):
+    with kbc.connect() as conn:
+        tid = kb.create_task(
+            conn, title="release pipeline",
+            body="Steps:\n1. bump version\n2. tag\n3. publish\n", triage=True,
+        )
+    outcome, _ = _auto_decompose(tid, _INCIDENT_FANOUT_PAYLOAD)
+    assert outcome.ok and outcome.fanout
+    assert len(outcome.child_ids) == 5
+
+
+def test_auto_fanout_allows_workflow_template(kanban_home):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="templated idea", triage=True)
+        conn.execute(
+            "UPDATE tasks SET workflow_template_id = 'wf-auth' WHERE id = ?",
+            (tid,),
+        )
+        conn.commit()
+    outcome, _ = _auto_decompose(tid, _INCIDENT_FANOUT_PAYLOAD)
+    assert outcome.ok and outcome.fanout
+
+
+def test_manual_decompose_is_never_gated(kanban_home):
+    """``hermes kanban decompose`` carries explicit human intent — a bare
+    body must not block it (only the auto path gates)."""
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="auth-trapped lane", triage=True)
+    patches = _patch_list_profiles(_INCIDENT_PROFILES)
+    for p in patches:
+        p.start()
+    try:
+        with _patch_aux_client(_INCIDENT_FANOUT_PAYLOAD):
+            outcome = decomp.decompose_task(tid, author="me")
+    finally:
+        for p in patches:
+            p.stop()
+    assert outcome.ok and outcome.fanout and not outcome.gated
+    assert len(outcome.child_ids) == 5
+
+
+@pytest.mark.parametrize("body, expected", [
+    (None, False),
+    ("", False),
+    ("There is an auth bug in the lane, fix it please.", False),
+    ("decompose: yes", True),
+    ("  Decompose:  YES  \n", True),
+    ("prose\ndecompose: yes\nmore prose", True),
+    ("decompose: yes, please and thanks", False),  # marker must be its own line
+    ("1. fix\n2. verify", True),
+    ("Step 1: fix\nStep 2: verify", True),
+    ("1) fix\n2) verify", True),
+    ("1. only one step and no more", False),  # a lone item is not a list
+    ("1 thing\n2 do things", False),  # numbers without delimiter
+])
+def test_fanout_evidence_body_rules(body, expected):
+    task = SimpleNamespace(workflow_template_id=None, body=body)
+    allowed, _why = decomp.fanout_evidence(task)
+    assert allowed is expected
