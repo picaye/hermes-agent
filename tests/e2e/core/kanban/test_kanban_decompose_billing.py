@@ -165,7 +165,9 @@ def prove_ticks(b: Board, proc: subprocess.Popen, k: int) -> None:
     """Create probe cards one at a time; each must be auto-decomposed (leave triage) by the gateway
     before the next is created, so returning means >= k further dispatcher ticks ran."""
     for i in range(k):
-        probe = b.create(f"tick probe {i}", "--triage")
+        # "decompose: yes" satisfies the fan-out evidence gate (t_a1978d6c): bare-title
+        # probes would be gated (correctly) and never leave triage to count ticks.
+        probe = b.create(f"tick probe {i}", "--triage", "--body", "decompose: yes")
         wait_until(lambda: proc.poll() is not None or b.task(probe)["status"] != "triage", 90,
                    f"probe {i} auto-decomposed by the gateway dispatcher")
         assert proc.poll() is None, f"gateway exited rc={proc.returncode}\n{gateway_tail(b)}"
