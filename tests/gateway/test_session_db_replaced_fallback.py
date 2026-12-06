@@ -9,6 +9,7 @@ import pytest
 from gateway.config import GatewayConfig
 from gateway.session import SessionStore
 from hermes_state import SessionDB
+from hermes_state_common import REPLACEMENT_CONFIRM_MIN_INTERVAL_S
 
 
 def _assert_diverted(tmp_path, sid, needle):
@@ -51,6 +52,14 @@ def test_replaced_state_db_diverts_pending_without_fts_rebuild(tmp_path, monkeyp
     alt.close()
     os.replace(other, live)
 
+    # t_7f1b9979 streak contract: the replacement is conclusive but unconfirmed —
+    # one probe round records sample 1 (pending, no latch), and a write that
+    # follows would still land. Pre-arm the streak, then cross the >=15 s
+    # confirmation window (same pattern as the state-level regression suite) so
+    # the next write's probe confirms the replacement and diverts to pending.
+    assert store._db._db_file_was_replaced() is False
+    store._db._db_replaced_streak._first_at -= REPLACEMENT_CONFIRM_MIN_INTERVAL_S
+
     store.append_to_transcript(
         sid, {"role": "user", "content": "after-replace", "timestamp": 2.0}
     )
@@ -89,6 +98,12 @@ def test_copyfile_replaced_state_db_diverts_pending_without_fts_rebuild(
     alt.create_session("other", "cli")
     alt.close()
     shutil.copyfile(other, live)
+
+    # t_7f1b9979 streak contract: a cp-over keeps the inode, so the mismatch is
+    # conclusive via the header application_id leg only — same two-sample debounce
+    # before the sticky latch (see the state-level regression suite).
+    assert store._db._db_file_was_replaced() is False
+    store._db._db_replaced_streak._first_at -= REPLACEMENT_CONFIRM_MIN_INTERVAL_S
 
     store.append_to_transcript(
         sid, {"role": "user", "content": "after-cp", "timestamp": 2.0}
