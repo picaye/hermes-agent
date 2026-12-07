@@ -928,3 +928,81 @@ def test_synthesized_run_for_unassigned_card_keeps_null_profile(kanban_home: Pat
             "SELECT profile, outcome FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (tid,),
         ).fetchone()
         assert (run["outcome"], run["profile"]) == ("blocked", None)
+
+
+# --------------------------------------------------------------------------- #
+# respawn_guarded event spam: one row per gate state, re-asserted hourly      #
+# --------------------------------------------------------------------------- #
+
+def _guard_event_rows(conn, tid: str) -> list[tuple]:
+    return [
+        (r["payload"], r["created_at"])
+        for r in conn.execute(
+            "SELECT payload, created_at FROM task_events "
+            "WHERE task_id = ? AND kind = 'respawn_guarded' ORDER BY id",
+            (tid,),
+        ).fetchall()
+    ]
+
+
+def test_dispatch_respawn_guarded_event_backs_off_per_gate(
+    kanban_home, monkeypatch: pytest.MonkeyPatch
+):
+    """A same-reason guard writes one event, re-asserts only after the backoff,
+    and writes immediately when the gate reason changes (t_74531176).
+
+    Dispatcher ticks are per-minute; per-tick ``respawn_guarded`` rows buried
+    the signal (t_2fee21c7: 361 events on a card correctly awaiting a human
+    merge). Companion probes read the gate's run start from these rows, so the
+    hourly re-assert must survive while the same gate keeps holding.
+    """
+    import hermes_cli.profiles as profiles
+
+    monkeypatch.setattr(profiles, "profile_exists", lambda name: True)
+    pr_comment = "Opened https://github.com/example/repo/pull/99 for review."
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="merge-gated lane task", assignee="dev")
+        kb.add_comment(conn, tid, author="dev", body=pr_comment)
+        assert kbd.check_respawn_guard(conn, tid) == "active_pr"
+
+        for _ in range(5):
+            res = kbd.dispatch_once(conn, dry_run=False)
+            assert dict(res.respawn_guarded).get(tid) == "active_pr"
+        rows = _guard_event_rows(conn, tid)
+        assert len(rows) == 1, f"expected one event for five guarded ticks, got {len(rows)}"
+
+        # Within the re-assert window: no new row.
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_events SET created_at = created_at - ? "
+                "WHERE task_id = ? AND kind = 'respawn_guarded'",
+                (kbd._RESPAWN_GUARD_EVENT_REASSERT_SECONDS - 100, tid),
+            )
+        kbd.dispatch_once(conn, dry_run=False)
+        assert len(_guard_event_rows(conn, tid)) == 1
+
+        # Past the window: the same gate re-asserts once (proof-of-life).
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE task_events SET created_at = created_at - 200 "
+                "WHERE task_id = ? AND kind = 'respawn_guarded'",
+                (tid,),
+            )
+        kbd.dispatch_once(conn, dry_run=False)
+        rows = _guard_event_rows(conn, tid)
+        assert len(rows) == 2
+        assert all('"active_pr"' in str(p) for p, _ in rows)
+
+        # Gate reason flips -> immediate new row, not backoff-suppressed.
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET last_failure_error = '403 access denied by upstream API' "
+                "WHERE id = ?",
+                (tid,),
+            )
+        assert kbd.check_respawn_guard(conn, tid) == "blocker_auth"
+        kbd.dispatch_once(conn, dry_run=False)
+        rows = _guard_event_rows(conn, tid)
+        assert len(rows) == 3
+        assert "blocker_auth" in str(rows[-1][0])
