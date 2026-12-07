@@ -358,6 +358,19 @@ def recover_receipted_execution(execution_id, job_id, *, success, error=None, de
              delivery_outcome, execution_id))
         _prune_unlocked(conn)
         record = _fetch(conn, execution_id)
+    # One INFO line per settled attempt (#t_2fee21c7 observability): the unattended-admission
+    # settlement replay (gateway/session_unattended_unknown.py → cron/scheduler_authority.py
+    # reconcile_pending → scheduler_bookkeeping.finish_completed_run(recovered=True)) used to
+    # write the short literal error='interrupted' rows with no trace of WHOSE run the
+    # successor closed. Names the prior owner so the settlement is attributable to a restart
+    # without sqlite forensics.
+    if record is not None:
+        logger.info(
+            "Cron receipt settlement: job_id=%s execution_id=%s status=%s "
+            "previous_owner_pid=%s reason=%s error=%s",
+            job_id, execution_id, record["status"], row["pid"],
+            f"successor settlement of {row['pid']}", record["error"],
+        )
     _emit_execution_state(record, delivery_outcome=delivery_outcome)
     record_cron_finish(record, delivery_outcome)
     return record
@@ -429,7 +442,7 @@ def recover_interrupted_executions() -> int:
     process is not killed)."""
     now = _hermes_now().isoformat()
     changed = 0
-    recovered: list[dict[str, Any]] = []
+    recovered: list[tuple[dict[str, Any], str]] = []
     # Derived on the first live-owned row only: the bound reads config, and the idle gateway
     # tick must stay config-free (tests/cron/test_idle_tick_config_skip.py).
     stale_after: Optional[float] = None
@@ -491,10 +504,22 @@ def recover_interrupted_executions() -> int:
             if cur.rowcount:
                 record = _fetch(conn, row["id"])
                 if record is not None:
-                    recovered.append(record)
+                    recovered.append((record, row["status"]))
         if changed:
             _prune_unlocked(conn)
-    for record in recovered:
+    # Name every reclaimed attempt in the log (#t_2fee21c7 observability): a count-only
+    # "Marked %d interrupted" line cannot attribute a cross-store sweep to one restart when
+    # the durable rows carry no per-job trace. One line per reclaim, same event as the
+    # count warnings at the call sites (cron/scheduler_provider.py startup recovery, the
+    # in-tick reclaim in cron/scheduler.py and cronjob_tools.py) — so every caller gains the
+    # IDs without a return-shape change.
+    for record, prior_status in recovered:
+        logger.warning(
+            "Cron dead-owner reclaim: job_id=%s execution_id=%s %s->unknown "
+            "owner_pid=%s claimed_at=%s reason=%s",
+            record["job_id"], record["id"], prior_status, record["pid"],
+            record["claimed_at"], record["error"],
+        )
         _emit_execution_state(record)
     return changed
 
