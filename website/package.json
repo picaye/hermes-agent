@@ -52,7 +52,8 @@
     "ws@^8": "8.23.0",
     "image-size": "npm:@nous-research/image-size@2.0.3",
     "tar": "7.5.22",
-    "tinypool": "2.2.0"
+    "tinypool": "2.2.0",
+    "es-toolkit": "1.53.1"
   },
   "browserslist": {
     "production": [
