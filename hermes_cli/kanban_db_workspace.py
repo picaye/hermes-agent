@@ -66,6 +66,71 @@ def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProce
     return run_git(["-C", str(repo_root), *args], cwd=None, env=guarded[1], timeout=timeout, git=guarded[0])
 
 
+_RUNNING_PATHS_SQL = (
+    "SELECT id, status, claim_lock, claim_expires, worker_pid, worker_started_at, workspace_path "
+    "FROM tasks WHERE id != ? AND status = 'running' AND workspace_path IS NOT NULL"
+)
+
+
+def _dir_key(raw: str) -> Optional[str]:
+    """Comparable identity of a stored directory; None when unusable (``~nobody/x``), which the claim
+    leaves to the spawn step: it fails that card alone instead of the whole tick."""
+    try:
+        return _path_key(Path(raw).expanduser().resolve(strict=False))
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _worktree_runs_in(path: Path, task_id: str, branch: str) -> bool:
+    """Whether :func:`_resolve_worktree_workspace` would run a ``worktree`` card in its stored path
+    itself: its own checkout on a retry, a fresh ``worktree add`` there, or another branch's checkout
+    with no repo around it to fall back to. A repo root anchors ``<repo>/.worktrees/<id>``."""
+    if _is_linked_worktree_checkout(path):
+        root = _repo_root_for_worktree_target(path.parent)
+        return (root is None or _git_current_branch(path) == branch
+                or _dir_key(str(root / ".worktrees" / task_id)) == _dir_key(str(path)))
+    return _path_key(_git_toplevel(path)) != _path_key(path.resolve(strict=False))
+
+
+def workspace_holder(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """Id of another running task working in ``task_id``'s directory, else None.
+
+    A ``running`` row holds its directory until the board releases it: the crash sweep opens every
+    dispatch tick, so a dead sibling is back in ``ready`` before the next claim. Without a sweep the
+    hold still ends once the claim has expired and no live worker backs it. A path-less task gets a
+    per-id directory and never collides; git is asked only on a path match."""
+    own = conn.execute(_WORKSPACE_ROW_SQL, (task_id,)).fetchone()
+    if own is None or not own["workspace_path"] or (key := _dir_key(own["workspace_path"])) is None:
+        return None
+    now = int(time.time())
+    for row in conn.execute(_RUNNING_PATHS_SQL, (task_id,)).fetchall():
+        if _dir_key(row["workspace_path"]) != key:
+            continue
+        if (_kb._to_epoch(row["claim_expires"]) or 0) <= now and not _kb._claim_is_live(row):
+            continue
+        if own["workspace_kind"] == "worktree" and not _worktree_runs_in(
+                Path(own["workspace_path"]).expanduser(), task_id,
+                (own["branch_name"] or "").strip() or f"wt/{task_id}"):
+            return None
+        return row["id"]
+    return None
+
+
+def refuse_busy_workspace_claim(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True (claim refused, card stays where it is) while another running task works in
+    ``task_id``'s directory; the next tick retries. One ``claim_rejected`` event per holder,
+    not one per tick. Caller holds the txn."""
+    holder = workspace_holder(conn, task_id)
+    if holder is None:
+        return False
+    payload = {"reason": "workspace_busy", "holder": holder}
+    last = conn.execute(
+        "SELECT kind, payload FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+    if last is None or last["kind"] != "claim_rejected" or last["payload"] != _kb._json_or_null(payload):
+        _kb._append_event(conn, task_id, "claim_rejected", payload)
+    return True
+
+
 def _has_active_children(conn: sqlite3.Connection, task_id: str) -> bool:
     return conn.execute(_ACTIVE_CHILDREN_SQL, (task_id,)).fetchone() is not None
 

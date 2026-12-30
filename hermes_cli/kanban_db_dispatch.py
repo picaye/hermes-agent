@@ -18,11 +18,7 @@ import time
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
-from typing import Any
-from typing import Callable
-from typing import Iterable
-from typing import Mapping
-from typing import Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 from typing import TYPE_CHECKING
 
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
@@ -100,7 +96,8 @@ class DispatchResult:
     respawn_guarded: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, reason)`` skipped by the respawn guard: ``"blocker_auth"``
     (quota/auth error — also auto-blocked), ``"recent_success"`` (completed run
-    within guard window), ``"active_pr"`` (GitHub PR URL in a recent comment)."""
+    within guard window), ``"active_pr"`` (GitHub PR URL in a recent comment),
+    ``"workspace_busy"`` (a running card works in the same directory)."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
@@ -1939,6 +1936,8 @@ def _dispatch_lane_task(
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task  # reassigned since the gates: CAS loses (#147534)
     claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
     if claimed is None:
+        if _kbw.workspace_holder(conn, task_id) is not None:
+            result.respawn_guarded.append((task_id, "workspace_busy"))
         return False
     try:
         resolved_branch_name = None
@@ -2088,24 +2087,22 @@ def _lane_rows(conn: sqlite3.Connection, status: str) -> list[sqlite3.Row]:
     ).fetchall()
 
 
-def _any_spawnable_review(
+def _next_spawnable_review(
     conn: sqlite3.Connection,
     review_rows: list[sqlite3.Row],
     *,
     board: Optional[str] = None,
     per_profile_cap: Optional[int] = None,
     per_profile_running: Optional[dict[str, int]] = None,
-) -> bool:
-    """Mirror review dispatch gates before reserving ready-lane capacity.
+) -> Optional[sqlite3.Row]:
+    """The first review row this tick could start, by the review lane's own gates.
 
-    Unimportable profiles fail open only when no allowlist is set. A
-    review row that :func:`_dispatch_lane_task` would refuse this tick — its
-    assignee already at the per-profile cap, or respawn-guarded — cannot
-    consume the reservation, so it must not withhold capacity from an
-    otherwise ready task (one such row would pin ``ready_budget`` to 0).
+    Unimportable profiles fail open only when no allowlist is set. A row that
+    :func:`_dispatch_lane_task` would refuse (assignee at the per-profile cap,
+    respawn-guarded, directory held by a running card) is passed over.
     """
     if not review_rows:
-        return False
+        return None
     profile_exists = _profile_exists_fn()
     running = per_profile_running or {}
     for row in review_rows:
@@ -2116,9 +2113,10 @@ def _any_spawnable_review(
             continue
         if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
             continue
-        if check_respawn_guard(conn, row["id"], lane="review", board=board) is None:
-            return True
-    return False
+        if (check_respawn_guard(conn, row["id"], lane="review", board=board) is None
+                and _kbw.workspace_holder(conn, row["id"]) is None):
+            return row
+    return None
 
 
 def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
@@ -2194,16 +2192,6 @@ def _dispatch_once_locked(
             "GROUP BY assignee"
         ):
             per_profile_running[prow["assignee"]] = int(prow["n"])
-    # Review-lane reservation: the ready loop runs first and would otherwise
-    # consume the ENTIRE shared budget, starving reviews under a sustained ready
-    # backlog. When spawnable review work exists and there is any budget, hold
-    # one slot back.
-    ready_budget = spawn_budget
-    if spawn_budget is not None and spawn_budget > 0 and _any_spawnable_review(
-        conn, review_rows, board=board,
-        per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
-    ):
-        ready_budget = max(spawn_budget - 1, 0)
     lane_kwargs: dict[str, Any] = dict(
         dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
         failure_limit=failure_limit, spawn_fn=spawn_fn,
@@ -2211,8 +2199,16 @@ def _dispatch_once_locked(
     )
     default_assignee = _resolve_default_assignee(default_assignee)
     spawned = 0
+    # One startable review goes first: a sustained ready backlog would otherwise take the
+    # whole shared budget, or that review's directory, on every tick.
+    lead_review = _next_spawnable_review(
+        conn, review_rows, board=board,
+        per_profile_cap=per_profile_cap, per_profile_running=per_profile_running,
+    ) if spawn_budget is None or spawn_budget > 0 else None
+    if lead_review is not None:
+        spawned += _dispatch_lane_task(conn, lead_review, lead_review["assignee"], result, lane="review", **lane_kwargs)
     for row in ready_rows:
-        if ready_budget is not None and spawned >= ready_budget:
+        if spawn_budget is not None and spawned >= spawn_budget:
             break
         row_assignee = row["assignee"]
         if not row_assignee:
@@ -2224,11 +2220,12 @@ def _dispatch_once_locked(
 
     # A review agent (sdlc-review) approves (→ done) or requests changes
     # (→ ready/todo). Review spawns share max_spawn with ready tasks. The loop
-    # checks the FULL shared ``spawn_budget`` — the reservation above caps the
-    # ready lane, it grants no extra capacity here.
+    # checks the same shared ``spawn_budget``: the lead review above already counts.
     for row in review_rows:
         if spawn_budget is not None and spawned >= spawn_budget:
             break
+        if row is lead_review:
+            continue
         if not row["assignee"]:
             result.skipped_unassigned.append(row["id"])
             continue
