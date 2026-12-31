@@ -10,10 +10,17 @@ from pathlib import Path
 import signal
 import threading
 import time
+from types import MethodType, SimpleNamespace
 
 import pytest
 
+from approval import write_approval as wa
+from gateway.run import GatewayRunner, _profile_runtime_scope
+from gateway.session_authorities import SessionAuthorities
+from gateway.session_local_recovery import local_adapter, local_adapter_map
+from gateway.slash_commands import GatewaySlashCommandsMixin
 from tests.gateway.fixtures.local_recovery_probe import Model, child_env, daemon, rpc, websocket
+from tests.gateway.test_session_create_tier_cwd import _owner
 
 _WRITES = {verb: 'control' for verb in ('approve', 'apply', 'reject', 'deny', 'drop', 'approval', 'mode')}
 # Every review subcommand the classic CLI serves, by the reach it needs on a local session: a
@@ -141,3 +148,54 @@ def test_local_session_reviews_staged_memory_writes(tmp_path):
     assert "No pending memory write with id 'nope'" in out['memory deny nope'], out
     assert 'Rejected 1 pending memory write' in out['memory drop all'], out
     assert not list((home / 'pending' / 'memory').glob('*.json'))
+
+
+@pytest.mark.parametrize('multiplexed', [False, True], ids=['single-profile', 'multiplexed'])
+def test_desktop_reject_all_clears_pending_writes_without_losing_profile_authority(
+        tmp_path, monkeypatch, multiplexed):
+    """Desktop slash.exec clears the routed profile's queue in either gateway mode."""
+    home, secondary = tmp_path / 'state', tmp_path / 'state' / 'profiles' / 'secondary'
+    home.mkdir(parents=True)
+    secondary.mkdir(parents=True)
+    _stage(home, 'deca0001', 'DESKTOP_REJECTED_A')
+    _stage(home, 'decb0002', 'DESKTOP_REJECTED_B')
+    config = {'model': {'default': 'review-model'}}
+    owners = [_owner(home, monkeypatch, config)]
+    if multiplexed:
+        owners.append(_owner(secondary, monkeypatch, config))
+    registry = SessionAuthorities(home, multiplexed=multiplexed)
+    for owner_home, (_store, owner_runner, authority, _connection) in zip((home, secondary), owners):
+        owner_runner._adapters_for_profile = lambda profile, authority=authority: local_adapter_map(authority)
+        local_adapter(authority)
+        registry.add(owner_home, authority, name=None if owner_home == home else 'secondary')
+    runner = owners[0][1]
+    launch_authority = owners[0][2]
+    runner._session_key_for_source = MethodType(GatewayRunner._session_key_for_source, runner)
+    runner._write_approval_setter = MethodType(GatewaySlashCommandsMixin._write_approval_setter, runner)
+    runner._handle_memory_command = MethodType(GatewaySlashCommandsMixin._handle_memory_command, runner)
+    runner._command_handler_table = lambda names: {'memory': runner._handle_memory_command}
+    runner.config = SimpleNamespace(multiplex_profiles=multiplexed)
+    runner.session_authorities = registry
+
+    async def probe():
+        with _profile_runtime_scope(home):
+            connection = owners[0][3]
+            created = await connection.dispatch({'id': 'desktop-review', 'method': 'session.create',
+                'params': {'request_id': 'desktop-review', 'source': 'gui', 'cwd': str(tmp_path), 'toolsets': []}})
+            assert 'result' in created, created
+            sid = created['result']['session_id']
+            live = launch_authority.sessions[sid]
+            local_adapter(launch_authority).register_source(live.source)
+            assert [record['id'] for record in wa.list_pending(wa.MEMORY)] == ['deca0001', 'decb0002']
+            rejected = await connection.dispatch({'id': 'reject-all', 'method': 'slash.exec',
+                'params': {'session_id': sid, 'command': 'memory reject all'}})
+            assert rejected.get('result', {}).get('output') == 'Rejected 2 pending memory write(s).', rejected
+            assert 'permission_denied' not in json.dumps(rejected), rejected
+            assert wa.list_pending(wa.MEMORY) == []
+
+    try:
+        asyncio.run(probe())
+    finally:
+        for _store, _owner_runner, _authority, connection in owners:
+            asyncio.run(connection.close())
+            _store.close_all_db_handles()
