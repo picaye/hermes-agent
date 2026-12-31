@@ -1,0 +1,70 @@
+name: Native Windows /mcp picker journey
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'Commit to test. Empty keeps the triggering commit.'
+        type: string
+        default: ''
+      allow_failure:
+        description: 'Record a before-fix reproduction without failing this evidence run.'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - hermes_cli/mcp_picker.py
+      - cli.py
+      - tests/e2e/core/windows/test_mcp_picker_windows_live.py
+      - .github/workflows/native-mcp-picker.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-mcp-picker-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  native-journey:
+    name: Real ConPTY /mcp selector (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+
+      - name: Set up locked Python and test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: '[]'
+          test-environment: 'true'
+          prune-python-cache: true
+
+      - name: Run native ConPTY journey
+        id: journey
+        continue-on-error: ${{ inputs.allow_failure == true }}
+        env:
+          MCP_JOURNEY_LOG: ${{ github.workspace }}/mcp-picker-journey.log
+        shell: bash
+        run: |
+          bash scripts/run_tests.sh \
+            tests/e2e/core/windows/test_mcp_picker_windows_live.py \
+            -- -m 'platforms and integration' -v
+
+      - name: Require the fixed journey to pass
+        if: steps.journey.outcome == 'failure' && inputs.allow_failure != 'true'
+        run: exit 1
+
+      - name: Upload native interaction transcript
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: native-mcp-picker-${{ github.sha }}
+          path: mcp-picker-journey.log
+          if-no-files-found: error
+          retention-days: 14
