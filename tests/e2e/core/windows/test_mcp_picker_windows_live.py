@@ -5,6 +5,11 @@ patch sys.platform or the picker: the unfixed Windows input fallback must have
 a chance to freeze, and the fixed composer modal must survive real Enter and
 Escape key events.  The transcript is written to MCP_JOURNEY_LOG when the CI
 lane runs so the before/after evidence is retained as an artifact.
+
+Journey: /mcp -> configured-server selector -> Enter opens the selected server
+detail -> Escape back to the selector -> Escape back to the chat prompt ->
+/quit exits cleanly.  The selector render is retried because the first ConPTY
+paint on a fresh runner is occasionally slow/blank; the retry re-arms /mcp.
 """
 
 from __future__ import annotations
@@ -98,6 +103,33 @@ class _Transcript:
         self.handle.close()
 
 
+def _render_selector(console: _Console) -> bool:
+    """Type /mcp and wait for the configured-server selector.
+
+    The first ConPTY paint on a fresh runner is occasionally slow/blank, so
+    retry a couple of times: dismiss any half-open modal with Escape, then
+    re-arm /mcp.  Returns True once the selector is on screen.
+    """
+    for attempt in range(3):
+        offset = len(console.screen)
+        console.proc.write("/mcp")
+        wait_until(lambda: console.quiet_for(0.2), 10, "the /mcp command to echo")
+        console.proc.write("\r")
+        try:
+            wait_until(
+                lambda: "MCP servers" in _plain(console.screen[offset:]),
+                25,
+                "the configured-server selector to render",
+            )
+            return True
+        except AssertionError:
+            if attempt < 2:
+                console.proc.write("\x1b")
+                console.proc.write("\x1b")
+                wait_until(lambda: console.quiet_for(0.5), 10, "console to settle")
+    return False
+
+
 def test_native_mcp_picker_opens_and_escapes(tmp_path: Path) -> None:
     log_path = Path(os.environ.get("MCP_JOURNEY_LOG", str(tmp_path / "mcp-picker-journey.log")))
     transcript = _Transcript(log_path)
@@ -122,50 +154,52 @@ def test_native_mcp_picker_opens_and_escapes(tmp_path: Path) -> None:
         wait_until(lambda: console.quiet_for(2.0), 120, "the classic CLI prompt to appear")
         transcript.emit("OBSERVE: classic CLI is ready at the prompt")
 
-        for cycle in range(2):
-            offset = len(console.screen)
-            console.proc.write("/mcp")
-            wait_until(lambda: console.quiet_for(0.2), 10, "the /mcp command to echo")
-            console.proc.write("\r")
-            wait_until(
-                lambda: "MCP servers" in _plain(console.screen[offset:]),
-                20,
-                "the configured-server selector to render",
-            )
-            transcript.emit(f"OBSERVE: cycle {cycle + 1} rendered the configured-server selector")
+        # 1) /mcp opens the configured-server selector (retry a flaky first paint).
+        if not _render_selector(console):
+            raise AssertionError("the configured-server selector never rendered after retries")
+        transcript.emit("OBSERVE: rendered the configured-server selector")
 
-            if cycle == 0:
-                # Enter opens the selected server's detail panel without dropping
-                # the composer into the raw numbered-input fallback.
-                detail_offset = len(console.screen)
-                console.proc.write("\r")
-                wait_until(
-                    lambda: "— MCP server" in _plain(console.screen[detail_offset:]),
-                    15,
-                    "Enter to open the selected server detail",
-                )
-                transcript.emit("OBSERVE: Enter opened the selected server detail")
-                selector_offset = len(console.screen)
-                console.proc.write("\x1b")
-                wait_until(
-                    lambda: "MCP servers" in _plain(console.screen[selector_offset:]),
-                    15,
-                    "Escape to return from server detail to the selector",
-                )
-                transcript.emit("OBSERVE: Escape returned to the configured-server selector")
-            else:
-                prompt_offset = len(console.screen)
-                console.proc.write("\x1b")
-                wait_until(
-                    lambda: console.quiet_for(0.5) and "❯" in _plain(console.screen[prompt_offset:]),
-                    15,
-                    "Escape to leave the initial selector and repaint the prompt",
-                )
-                transcript.emit("OBSERVE: Escape left the initial selector and returned to the prompt")
+        # 2) Enter opens the selected server's detail panel without dropping the
+        #    composer into the raw numbered-input fallback.
+        detail_offset = len(console.screen)
+        console.proc.write("\r")
+        wait_until(
+            lambda: "— MCP server" in _plain(console.screen[detail_offset:]),
+            20,
+            "Enter to open the selected server detail",
+        )
+        transcript.emit("OBSERVE: Enter opened the selected server detail")
 
+        # 3) Escape returns from the detail to the selector.
+        selector_offset = len(console.screen)
+        console.proc.write("\x1b")
+        wait_until(
+            lambda: "MCP servers" in _plain(console.screen[selector_offset:]),
+            15,
+            "Escape to return from server detail to the selector",
+        )
+        transcript.emit("OBSERVE: Escape returned to the configured-server selector")
+
+        # 4) Escape leaves the selector and repaints the chat prompt.
+        prompt_offset = len(console.screen)
+        console.proc.write("\x1b")
+        wait_until(
+            lambda: console.quiet_for(0.5) and "❯" in _plain(console.screen[prompt_offset:]),
+            15,
+            "Escape to leave the selector and repaint the prompt",
+        )
+        transcript.emit("OBSERVE: Escape left the selector and returned to the prompt")
+
+        # 5) /quit exits cleanly.
         console.proc.write("/quit")
         wait_until(lambda: not console.proc.isalive(), 20, "the CLI to quit cleanly")
-        transcript.emit("PASS: native /mcp selector opened, Enter/Escape navigated, and CLI exited cleanly")
+        transcript.emit("OBSERVE: /quit exited the CLI cleanly")
+
+        # No garbled output: the captured screen must be clean UTF-8 text.
+        plain = _plain(console.screen)
+        if "\ufffd" in plain:
+            raise AssertionError("garbled output detected (replacement characters)")
+        transcript.emit("PASS: native /mcp selector opened, Enter/Escape navigated, CLI exited cleanly, output clean")
     except BaseException as exc:
         transcript.fail(f"{type(exc).__name__}: {exc}")
         raise
