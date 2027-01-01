@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 
+import { EventEmitter } from 'node:events'
+
 import { test, vi } from 'vitest'
 
 // terminal-ipc.ts loads Electron and the native PTY at module scope; both are
@@ -24,6 +26,7 @@ vi.mock('./ssh-connection', async importOriginal => ({
 import type { ConnectionRegistry } from './connection-registry'
 import { terminalGatewayTarget } from './terminal-gateway-target'
 import { registerTerminalIpc } from './terminal-ipc'
+import { type RegistrySshPoolEntry } from './window-connection-route'
 
 const registry = {
   connections: [
@@ -198,3 +201,87 @@ test('a tab that recorded no gateway adopts This device when its shell ran here'
   assert.notEqual(ownerless.argv?.[0], '/usr/bin/ssh')
   assert.equal(ownerless.session.connectionId, 'local')
 })
+
+for (const early of [false, true]) {
+  test(`owner destroyed ${early ? 'before' : 'after'} deferred SSH readiness`, async () => {
+    const pool = new Map<string, RegistrySshPoolEntry>()
+    let release!: () => void
+    let waiting = 0
+    const gate = new Promise<void>(resolve => {
+      release = resolve
+    })
+    const api = registerTerminalIpc({
+      activeSshTerminalTarget: () => null,
+      ensureBackend: async () => undefined,
+      ensureGatewayBackend: async () => {
+        waiting++
+        await gate
+      },
+      findOnPath: () => null,
+      gatewayTarget: owner => terminalGatewayTarget(owner, registry, pool),
+      getSshConnectionState: scope => pool.get(scope),
+      isWindows: false,
+      rememberLog: () => {},
+      sshBinary: () => '/usr/bin/ssh'
+    })
+    const start = handles.map.get('hermes:terminal:start') as Start
+    const fakes = Array.from({ length: 50 }, () => fakePty())
+    spawnMock.fn.mockReset()
+    for (const fake of fakes) spawnMock.fn.mockReturnValueOnce(fake.pty)
+
+    let dead = false
+    const senders = fakes.map((_, id) =>
+      Object.assign(new EventEmitter(), {
+        id: id + 20,
+        isDestroyed: () => dead,
+        send: vi.fn()
+      })
+    )
+    const destroy = () => {
+      dead = true
+      for (const sender of senders) sender.emit('destroyed')
+    }
+
+    try {
+      const pending = senders.map(sender =>
+        start(
+          { sender: sender as unknown as ReturnType<typeof makeSender> },
+          { connectionId: 'nas', profile: 'default' }
+        )
+      )
+      assert.equal(waiting, 50)
+      assert.equal(spawnMock.fn.mock.calls.length, 0)
+
+      if (early) destroy()
+      pool.set('conn:nas::default', nasTunnel)
+      release()
+      const settled = await Promise.allSettled(pending)
+      if (!early) destroy()
+
+      const spawned = spawnMock.fn.mock.calls.length
+      const killed = fakes.filter(fake => fake.pty.kill.mock.calls.length > 0).length
+
+      assert.equal(spawned, early ? 0 : 50)
+      assert.equal(killed, spawned)
+      assert.equal(settled.filter(item => item.status === 'rejected').length, 0)
+
+      if (early) {
+        // No session is retained without a PTY, and no listener is added after
+        // the owner has already fired its one and only destroyed event.
+        assert.ok(
+          settled.every(item => item.status === 'fulfilled' && item.value.id === ''),
+          'destroyed owners must receive no retained session'
+        )
+        assert.ok(senders.every(sender => sender.listenerCount('destroyed') === 0))
+        assert.ok(senders.every(sender => sender.send.mock.calls.length === 0))
+      } else {
+        assert.ok(
+          settled.every(item => item.status === 'fulfilled' && item.value.id !== ''),
+          'ready owners must retain their sessions until destruction'
+        )
+      }
+    } finally {
+      api.disposeAllTerminalSessions()
+    }
+  })
+}
