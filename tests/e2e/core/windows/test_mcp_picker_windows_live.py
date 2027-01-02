@@ -41,6 +41,16 @@ def _plain(screen: str) -> str:
     return _ANSI.sub("", screen).replace("\r", "")
 
 
+def _detail_open(raw: str) -> bool:
+    """The server detail panel is identified by its Status/View tools rows.
+
+    The modal title ("… — MCP server") is repainted by the composer and can be
+    garbled in the raw ConPTY stream, so the stable rows are the reliable signal.
+    """
+    plain = _plain(raw)
+    return "Status:" in plain and "View tools" in plain
+
+
 class _Console:
     """A real ConPTY running Hermes, with a thread draining its output."""
 
@@ -70,6 +80,10 @@ class _Console:
     @property
     def screen(self) -> str:
         return "".join(self._chunks)
+
+    def dump_raw(self, path: Path) -> None:
+        """Persist the raw ConPTY byte stream so a terminal emulator can replay it."""
+        path.write_text(self.screen, encoding="utf-8", errors="replace")
 
     def quiet_for(self, seconds: float) -> bool:
         return bool(self._chunks) and time.monotonic() - self._last >= seconds
@@ -168,7 +182,7 @@ def test_native_mcp_picker_opens_and_escapes(tmp_path: Path) -> None:
         console.proc.write("\r")
         try:
             wait_until(
-                lambda: "— MCP server" in _plain(console.screen[detail_offset:]),
+                lambda: _detail_open(console.screen[detail_offset:]),
                 20,
                 "Enter to open the selected server detail",
             )
@@ -182,7 +196,7 @@ def test_native_mcp_picker_opens_and_escapes(tmp_path: Path) -> None:
             detail_offset = len(console.screen)
             console.proc.write("\r")
             wait_until(
-                lambda: "— MCP server" in _plain(console.screen[detail_offset:]),
+                lambda: _detail_open(console.screen[detail_offset:]),
                 20,
                 "Enter to open the selected server detail (after re-arm)",
             )
@@ -221,6 +235,10 @@ def test_native_mcp_picker_opens_and_escapes(tmp_path: Path) -> None:
         console.proc.write("/quit")
         wait_until(lambda: not console.proc.isalive(), 20, "the CLI to quit cleanly")
         transcript.emit("OBSERVE: /quit exited the CLI cleanly")
+
+        # Persist the raw ConPTY stream so the transcript can be replayed through a
+        # terminal emulator; ANSI-stripping alone concatenates overlapping repaints.
+        console.dump_raw(tmp_path / "mcp-picker-journey.raw")
 
         # No garbled output: the captured screen must be clean UTF-8 text.
         plain = _plain(console.screen)
