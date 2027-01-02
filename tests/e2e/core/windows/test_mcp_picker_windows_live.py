@@ -51,6 +51,16 @@ def _detail_open(raw: str) -> bool:
     return "Status:" in plain and "View tools" in plain
 
 
+def _selector_open(raw: str) -> bool:
+    """The configured-server selector is identified by its server row and hint row.
+
+    The modal title is repainted by the composer and can be garbled in the raw
+    ConPTY stream, so the stable rows are the reliable signal.
+    """
+    plain = _plain(raw)
+    return "windowsdemo" in plain and "Type 1/2/3" in plain
+
+
 class _Console:
     """A real ConPTY running Hermes, with a thread draining its output."""
 
@@ -131,7 +141,7 @@ def _render_selector(console: _Console) -> bool:
         console.proc.write("\r")
         try:
             wait_until(
-                lambda: "MCP servers" in _plain(console.screen[offset:]),
+                lambda: _selector_open(console.screen[offset:]),
                 25,
                 "the configured-server selector to render",
             )
@@ -210,7 +220,7 @@ def test_native_mcp_picker_opens_and_escapes(tmp_path: Path) -> None:
         selector_offset = len(console.screen)
         console.proc.write("\x1b")
         wait_until(
-            lambda: "MCP servers" in _plain(console.screen[selector_offset:]),
+            lambda: _selector_open(console.screen[selector_offset:]),
             15,
             "Escape to return from server detail to the selector",
         )
@@ -238,7 +248,7 @@ def test_native_mcp_picker_opens_and_escapes(tmp_path: Path) -> None:
 
         # Persist the raw ConPTY stream so the transcript can be replayed through a
         # terminal emulator; ANSI-stripping alone concatenates overlapping repaints.
-        console.dump_raw(tmp_path / "mcp-picker-journey.raw")
+        console.dump_raw(Path(os.environ.get("MCP_JOURNEY_LOG", str(tmp_path / "mcp-picker-journey.log"))).with_name("mcp-picker-journey.raw"))
 
         # No garbled output: the captured screen must be clean UTF-8 text.
         plain = _plain(console.screen)
