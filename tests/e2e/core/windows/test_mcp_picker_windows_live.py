@@ -160,15 +160,37 @@ def test_native_mcp_picker_opens_and_escapes(tmp_path: Path) -> None:
         transcript.emit("OBSERVE: rendered the configured-server selector")
 
         # 2) Enter opens the selected server's detail panel without dropping the
-        #    composer into the raw numbered-input fallback.
+        #    composer into the raw numbered-input fallback.  The ConPTY repaint on a
+        #    fresh runner can leave the modal painted but not yet interactive, so
+        #    settle before Enter and re-arm /mcp once if the first Enter is swallowed.
+        wait_until(lambda: console.quiet_for(0.5), 10, "the selector to settle")
         detail_offset = len(console.screen)
         console.proc.write("\r")
-        wait_until(
-            lambda: "— MCP server" in _plain(console.screen[detail_offset:]),
-            20,
-            "Enter to open the selected server detail",
-        )
+        try:
+            wait_until(
+                lambda: "— MCP server" in _plain(console.screen[detail_offset:]),
+                20,
+                "Enter to open the selected server detail",
+            )
+        except AssertionError:
+            transcript.emit("RETRY: Enter did not open the detail; dismissing and re-arming /mcp")
+            console.proc.write("\x1b")
+            wait_until(lambda: console.quiet_for(0.5), 10, "console to settle")
+            if not _render_selector(console):
+                raise
+            wait_until(lambda: console.quiet_for(0.5), 10, "the selector to settle")
+            detail_offset = len(console.screen)
+            console.proc.write("\r")
+            wait_until(
+                lambda: "— MCP server" in _plain(console.screen[detail_offset:]),
+                20,
+                "Enter to open the selected server detail (after re-arm)",
+            )
         transcript.emit("OBSERVE: Enter opened the selected server detail")
+        detail_frame = _plain(console.screen[detail_offset:])
+        transcript.emit("DELTA[CR]:\n" + detail_frame[-2500:])
+        if "Status:" not in detail_frame or "View tools" not in detail_frame:
+            raise AssertionError("the server detail panel did not render its Status/View tools rows")
 
         # 3) Escape returns from the detail to the selector.
         selector_offset = len(console.screen)
@@ -179,6 +201,11 @@ def test_native_mcp_picker_opens_and_escapes(tmp_path: Path) -> None:
             "Escape to return from server detail to the selector",
         )
         transcript.emit("OBSERVE: Escape returned to the configured-server selector")
+        wait_until(lambda: console.quiet_for(0.5), 10, "the selector to settle")
+        selector_frame = _plain(console.screen[selector_offset:])
+        transcript.emit("DELTA[ESC-detail]:\n" + selector_frame[-2500:])
+        if "windowsdemo" not in selector_frame or "Type 1/2/3" not in selector_frame:
+            raise AssertionError("Escape did not repaint the configured-server selector cleanly")
 
         # 4) Escape leaves the selector and repaints the chat prompt.
         prompt_offset = len(console.screen)
